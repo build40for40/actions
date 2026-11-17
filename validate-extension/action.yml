@@ -1,0 +1,55 @@
+name: Validate extension
+description: Check a browser extension's manifest against the store rules, list what's in the packaged zips, and lint the Firefox package when there is one.
+
+inputs:
+  manifest:
+    description: Path to the extension's manifest.json.
+    default: extension/manifest.json
+  packages:
+    description: Glob of the packaged zips to list. Leave empty to skip.
+    default: dist/*.zip
+  firefox-package:
+    description: Glob matching the Firefox zip, linted with web-ext. Leave empty to skip.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Validate manifest
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        jq -e '
+          .manifest_version == 3 and
+          (.name | type == "string" and length > 0 and length <= 75) and
+          (.version | type == "string" and test("^[0-9]{1,5}([.][0-9]{1,5}){0,3}$"))
+        ' "$MANIFEST" > /dev/null || {
+          echo "::error file=$MANIFEST::The manifest needs manifest_version 3, a name of 1 to 75 characters and a version of up to four dot separated numbers."
+          exit 1
+        }
+
+    - name: List store packages
+      if: inputs.packages != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        shopt -s nullglob
+        zips=($PACKAGES)
+        [ ${#zips[@]} -gt 0 ] || { echo "::error::No package matches $PACKAGES."; exit 1; }
+        for zip in "${zips[@]}"; do unzip -l "$zip"; done
+
+    - name: Lint the Firefox package
+      if: inputs.firefox-package != ''
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.firefox-package }}
+      run: |
+        shopt -s nullglob
+        zips=($PACKAGE)
+        [ ${#zips[@]} -eq 1 ] || { echo "::error::Expected one Firefox package matching $PACKAGE, found ${#zips[@]}."; exit 1; }
+        rm -rf "$RUNNER_TEMP/firefox"
+        mkdir -p "$RUNNER_TEMP/firefox"
+        unzip -q "${zips[0]}" -d "$RUNNER_TEMP/firefox"
+        npx --yes web-ext@10.8.0 lint --source-dir "$RUNNER_TEMP/firefox"

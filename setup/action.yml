@@ -1,0 +1,67 @@
+name: Setup
+description: Check out the repo, install Node and install the dependencies, with pnpm when the repo root has a pnpm-lock.yaml and npm otherwise.
+
+inputs:
+  working-directory:
+    description: Folder of the package to install. Only matters for an npm repo with one lockfile per package.
+    default: .
+  node-version-file:
+    description: File holding the Node version. Defaults to .node-version in the working directory, then in the repo root.
+    default: ""
+  fetch-depth:
+    description: How much history to check out. 0 fetches all of it.
+    default: "1"
+
+outputs:
+  package-manager:
+    description: npm or pnpm.
+    value: ${{ steps.detect.outputs.manager }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: ${{ inputs.fetch-depth }}
+
+    - name: Pick the package manager and Node version file
+      id: detect
+      shell: bash
+      env:
+        DIR: ${{ inputs.working-directory }}
+        NODE_FILE: ${{ inputs.node-version-file }}
+      run: |
+        if [ -f pnpm-lock.yaml ]; then
+          manager=pnpm
+          lockfile=pnpm-lock.yaml
+        else
+          manager=npm
+          lockfile="$DIR/package-lock.json"
+        fi
+        if [ -z "$NODE_FILE" ]; then
+          if [ -f "$DIR/.node-version" ]; then NODE_FILE="$DIR/.node-version"; else NODE_FILE=.node-version; fi
+        fi
+        [ -f "$NODE_FILE" ] || { echo "::error::No Node version file at $NODE_FILE. Add a .node-version to the repo."; exit 1; }
+        {
+          echo "manager=$manager"
+          echo "lockfile=$lockfile"
+          echo "node-file=$NODE_FILE"
+        } >> "$GITHUB_OUTPUT"
+
+    - if: steps.detect.outputs.manager == 'pnpm'
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: ${{ steps.detect.outputs.node-file }}
+        cache: ${{ steps.detect.outputs.manager }}
+        cache-dependency-path: ${{ steps.detect.outputs.lockfile }}
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        MANAGER: ${{ steps.detect.outputs.manager }}
+      run: |
+        if [ "$MANAGER" = pnpm ]; then pnpm install --frozen-lockfile; else npm ci; fi

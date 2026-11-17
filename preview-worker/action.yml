@@ -1,0 +1,91 @@
+name: Preview Worker
+description: On a pull request, upload a preview version of a Cloudflare Worker under an alias named after the branch, and comment its link on the pull request.
+
+inputs:
+  api-token:
+    description: Cloudflare API token. When it's empty (no secret yet, or a pull request from a fork) nothing happens.
+    default: ""
+  account-id:
+    description: Cloudflare account id. Leave empty when the wrangler config has account_id.
+    default: ""
+  working-directory:
+    description: Folder that holds the wrangler config.
+    default: .
+  path:
+    description: Path added to the preview link, for an app served under one, like /joyo/.
+    default: ""
+  alias-length:
+    description: Longest alias allowed. The alias, a dash and the Worker's name must fit in a 63 character DNS label.
+    default: "30"
+  package-manager:
+    description: npm or pnpm. Pass the setup action's package-manager output in a pnpm repo.
+    default: ""
+  github-token:
+    description: Token used to comment. The job needs the pull-requests write permission.
+    default: ${{ github.token }}
+
+outputs:
+  url:
+    description: The preview link, empty when no preview was uploaded.
+    value: ${{ steps.comment.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    # A preview can only be uploaded to a Worker that exists, so until the first merge deploys it, skip it.
+    - name: Check the Worker exists
+      id: exists
+      if: inputs.api-token != '' && github.event_name == 'pull_request'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ inputs.api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
+      run: |
+        if npx wrangler deployments list > /dev/null 2>&1; then
+          echo "yes=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::No preview: the Worker doesn't exist until this repo's first merge to main deploys it."
+        fi
+
+    - name: Name the preview
+      id: alias
+      if: steps.exists.outputs.yes == 'true'
+      shell: bash
+      env:
+        BRANCH: ${{ github.head_ref }}
+        LENGTH: ${{ inputs.alias-length }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        alias=$(echo "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-"$LENGTH" | sed -E 's/-+$//')
+        [ -n "$alias" ] || alias="pr-$PR"
+        echo "alias=$alias" >> "$GITHUB_OUTPUT"
+
+    - name: Upload a preview
+      id: preview
+      if: steps.exists.outputs.yes == 'true'
+      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+      with:
+        apiToken: ${{ inputs.api-token }}
+        accountId: ${{ inputs.account-id }}
+        workingDirectory: ${{ inputs.working-directory }}
+        packageManager: ${{ inputs.package-manager }}
+        command: versions upload --preview-alias ${{ steps.alias.outputs.alias }}
+
+    - name: Comment the preview link
+      id: comment
+      if: steps.preview.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        OUTPUT: ${{ steps.preview.outputs.command-output }}
+        PR: ${{ github.event.pull_request.number }}
+        SHA: ${{ github.event.pull_request.head.sha }}
+        URL_PATH: ${{ inputs.path }}
+      run: |
+        url=$(echo "$OUTPUT" | sed -nE 's/.*Version Preview Alias URL: (https:[^ ]+).*/\1/p' | head -1)
+        [ -n "$url" ] || { echo "::warning::No preview alias URL in the wrangler output."; exit 0; }
+        if [ -n "$URL_PATH" ]; then url="${url%/}/${URL_PATH#/}"; fi
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+        gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --edit-last --create-if-none --body "Preview of ${SHA::7}: $url"

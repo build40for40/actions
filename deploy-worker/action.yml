@@ -1,0 +1,74 @@
+name: Deploy Worker
+description: Deploy a Cloudflare Worker with wrangler, sending its secrets in the same version as the code and applying D1 migrations first when asked.
+
+inputs:
+  api-token:
+    description: Cloudflare API token. When it's empty the deploy is skipped with a notice, so a repo without the secret stays green.
+    default: ""
+  account-id:
+    description: Cloudflare account id. Leave empty when the wrangler config has account_id.
+    default: ""
+  working-directory:
+    description: Folder that holds the wrangler config.
+    default: .
+  secrets:
+    description: Names of environment variables to send as Worker secrets, one per line. An empty or unset one is left as it was on the Worker.
+    default: ""
+  d1-database:
+    description: Name of a D1 database whose migrations are applied before the deploy.
+    default: ""
+  package-manager:
+    description: npm or pnpm. Pass the setup action's package-manager output in a pnpm repo.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Skip deploy
+      if: inputs.api-token == ''
+      shell: bash
+      run: echo "::notice::Deploy skipped because the Cloudflare API token secret isn't set."
+
+    - name: Gather the Worker's secrets
+      id: plan
+      if: inputs.api-token != ''
+      shell: bash
+      env:
+        NAMES: ${{ inputs.secrets }}
+        D1_DATABASE: ${{ inputs.d1-database }}
+      run: |
+        file="$RUNNER_TEMP/worker-secrets.json"
+        umask 077
+        jq -n --arg names "$NAMES" '
+          [$names | split("\n")[] | gsub("\\s"; "") | select(length > 0)]
+          | map({key: ., value: env[.]} | select(.value != null and .value != ""))
+          | from_entries
+        ' > "$file"
+        while IFS= read -r name; do
+          name=$(echo "$name" | tr -d '[:space:]')
+          [ -n "$name" ] || continue
+          [ -n "${!name:-}" ] || echo "::warning::$name isn't a secret this job can see, so the Worker keeps whatever it had."
+        done <<< "$NAMES"
+        deploy=deploy
+        if [ "$(jq length "$file")" -gt 0 ]; then deploy="deploy --secrets-file $file"; fi
+        {
+          echo "command<<EOF"
+          if [ -n "$D1_DATABASE" ]; then echo "d1 migrations apply $D1_DATABASE --remote"; fi
+          echo "$deploy"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Deploy to production
+      if: inputs.api-token != ''
+      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+      with:
+        apiToken: ${{ inputs.api-token }}
+        accountId: ${{ inputs.account-id }}
+        workingDirectory: ${{ inputs.working-directory }}
+        packageManager: ${{ inputs.package-manager }}
+        command: ${{ steps.plan.outputs.command }}
+
+    - name: Remove the secrets file
+      if: always()
+      shell: bash
+      run: rm -f "$RUNNER_TEMP/worker-secrets.json"
